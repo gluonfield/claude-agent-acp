@@ -3,13 +3,12 @@ import { randomUUID } from "crypto";
 import { query } from "@anthropic-ai/claude-agent-sdk";
 import type { ModelInfo } from "@anthropic-ai/claude-agent-sdk";
 import type { SessionConfigOption } from "@agentclientprotocol/sdk/unstable";
+import { matchResumedModel, modelEntryFor } from "../reported-model.js";
 import {
   aliasResumedModelRow,
   resolveModelPreference,
   applyAvailableModelsAllowlist,
   deniedModelIds,
-  matchResumedModel,
-  modelEntryFor,
 } from "../session-model.js";
 import { effortFlagSettings, settingsEffortForModel } from "../session-effort.js";
 
@@ -271,6 +270,11 @@ describe("matchResumedModel", () => {
   it("still resolves non-default live models against the picker entries", () => {
     expect(matchResumedModel(LIVE_SHAPED_MODELS, "claude-sonnet-5").value).toBe("sonnet");
     expect(matchResumedModel(LIVE_SHAPED_MODELS, "claude-haiku-4-5-20251001").value).toBe("haiku");
+  });
+
+  it("does not borrow a different explicit context window on resume", () => {
+    const id = "claude-opus-4-8[2m]";
+    expect(matchResumedModel(LIVE_SHAPED_MODELS, id).value).toBe(id);
   });
 
   it("keeps a provider-reported variant distinct from a similar picker name", () => {

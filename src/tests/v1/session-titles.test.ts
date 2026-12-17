@@ -155,6 +155,26 @@ describe("session titles", () => {
     expect(titles()).toEqual(["Stable title"]);
   });
 
+  it.each(["onTurnEnd", "publishCurrent"] as const)(
+    "does not replace a native rename with stale session info from %s",
+    async (read) => {
+      const { client, titles } = titleRecorder();
+      const agent = newAgent(client);
+      const input = new Pushable();
+      const session = mockSessionState({ query: wrapQuery(oneTurn(input)), input }, agent);
+      vi.mocked(getSessionInfo).mockResolvedValueOnce({
+        sessionId: "test-session",
+        summary: "Old",
+        customTitle: "Old",
+        lastModified: 1,
+      });
+      const pending = session.titles[read](session);
+      await session.titles.onCliTitleChanged("New");
+      await pending;
+      expect(titles()).toEqual(["New"]);
+    },
+  );
+
   it("sends the current title and updatedAt on request, even when already sent", async () => {
     const updates: any[] = [];
     const agent = newAgent({

@@ -72,7 +72,7 @@ import { v1PromptRequest } from "./prompt.js";
 import { V2Background, stateUpdate as currentStateUpdate } from "./background.js";
 import type { V2UpdateTranslator } from "./update-translator.js";
 import { isLocalCommandOutput } from "../message-filters.js";
-import { MODEL_CONFIG_ID } from "../session-model.js";
+import { MODEL_CONFIG_ID } from "../reported-model.js";
 import type { UnservedMcpServer } from "../mcp-servers.js";
 import type { ProviderConfig } from "../providers.js";
 import { modelRefusalFallback, noticeUpdate } from "../session-notices.js";

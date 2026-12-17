@@ -80,8 +80,8 @@ import {
   modelDisplayName,
   modelEntryFor,
   resolveReportedModel,
-  type SessionModelState,
-} from "../session-model.js";
+} from "../reported-model.js";
+import { type SessionModelState } from "../session-model.js";
 import type { SettingsManager } from "../settings.js";
 import { refreshedSessionModels } from "../model-list-refresh.js";
 import type { ProviderConfig } from "../providers.js";

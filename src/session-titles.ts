@@ -5,7 +5,6 @@ import {
   type SDKMessage,
   type SDKSessionInfo,
 } from "@anthropic-ai/claude-agent-sdk";
-import { ExplicitTitle } from "./session-index/explicit-title.js";
 
 export interface TitledSession {
   readonly query: Query;
@@ -56,7 +55,8 @@ export function titleChangedTo(message: SDKMessage): string | undefined {
 export class SessionTitles {
   private lastTitle?: string;
   private settled = false;
-  private readonly explicit = new ExplicitTitle();
+  private revision = 0;
+  private pendingRenames = 0;
   private persistedTitle?: string;
 
   get storedTitle(): string | undefined {
@@ -74,25 +74,16 @@ export class SessionTitles {
 
   reset(): void {
     this.settled = false;
-    this.explicit.reset();
+    this.revision++;
     this.lastTitle = undefined;
     this.persistedTitle = undefined;
   }
 
   async onTurnEnd(session: TitledSession): Promise<void> {
-    if (this.explicit.settledByClient) {
-      const renames = this.explicit.renames;
-      const info = await this.readSessionInfo(session);
-      const stored = info?.customTitle;
-      if (stored && this.explicit.settledByClient && this.explicit.renames === renames) {
-        await this.publish(stored, info.lastModified);
-      }
-      return;
-    }
-    if (this.explicit.active) return;
-    const renames = this.explicit.renames;
+    if (this.pendingRenames) return;
+    const revision = this.revision;
     const info = await this.readSessionInfo(session);
-    if (this.explicit.active || this.explicit.renames !== renames) return;
+    if (this.revision !== revision) return;
     if (info?.customTitle) {
       this.settled = true;
       await this.publish(info.customTitle, info.lastModified);
@@ -105,14 +96,16 @@ export class SessionTitles {
     publish: string | ((stored: string | undefined) => string) | undefined,
     persist: () => Promise<string | undefined | void>,
   ): Promise<void> {
+    this.revision++;
+    this.pendingRenames++;
     let stored: string | undefined;
-    await this.explicit.apply(async () => {
+    try {
       stored = (await persist()) ?? undefined;
-      if (stored !== undefined) this.persistedTitle = stored;
-      const named = stored !== undefined || publish !== undefined;
-      if (named) this.settled = true;
-      return named;
-    });
+    } finally {
+      this.pendingRenames--;
+    }
+    if (stored !== undefined) this.persistedTitle = stored;
+    if (stored !== undefined || publish !== undefined) this.settled = true;
     const title = typeof publish === "function" ? publish(stored) : publish;
     if (title === undefined) return;
     this.lastTitle = title;
@@ -123,7 +116,10 @@ export class SessionTitles {
   }
 
   async publishCurrent(session: TitledSession): Promise<void> {
+    if (this.pendingRenames) return;
+    const revision = this.revision;
     const info = await this.readSessionInfo(session);
+    if (revision !== this.revision) return;
     const stored =
       info?.customTitle || (this.settled && this.lastTitle ? undefined : info?.summary);
     const title = stored
@@ -146,7 +142,8 @@ export class SessionTitles {
   }
 
   async onCliTitleChanged(title: string): Promise<void> {
-    if (this.explicit.changing) return;
+    if (this.pendingRenames) return;
+    this.revision++;
     this.settled = true;
     this.rememberStoredTitle(title);
     await this.publish(title);

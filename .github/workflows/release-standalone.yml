@@ -6,7 +6,6 @@ on:
       version:
         description: "Standalone release version, without leading v"
         required: true
-        default: "0.118.1-jaz.1"
 
 permissions:
   contents: write
@@ -47,7 +46,7 @@ jobs:
           prerelease: false
           generate_release_notes: false
           body: |
-            Claude ACP 0.118.1 with Claude Agent SDK 0.3.351 and Claude Code 2.1.351.
+            Claude ACP ${{ inputs.version }} bundles the pinned Claude Agent SDK and Claude Code CLI.
 
             Preserves Jaz MCP refresh, native effort defaults, provider-reported context windows, and subagent/work-state reporting. Session titles and automatic compaction follow Claude Code without adapter-initiated model requests.
 

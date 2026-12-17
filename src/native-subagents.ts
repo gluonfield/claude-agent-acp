@@ -9,7 +9,7 @@ import path from "node:path";
 import type { AcpSessionNotification, SubagentForm, SubagentState } from "./acp-subagents.js";
 import { AIR_SUBAGENT_KEY, airExtensionMeta } from "./air-extension.js";
 import { orderedConfigOptions } from "./session-config-options.js";
-import { MODEL_CONFIG_ID } from "./session-model.js";
+import { MODEL_CONFIG_ID } from "./reported-model.js";
 import { isFinalToolCallStatus } from "./tool-calls/renderer.js";
 import { childTaskState, type TaskState } from "./tools.js";
 

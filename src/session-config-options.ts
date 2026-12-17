@@ -25,9 +25,9 @@ import {
   type FastModeOptionState,
 } from "./session-fast-mode.js";
 import { MODE_CONFIG_ID, SessionModeManager } from "./session-mode.js";
+import { MODEL_CONFIG_ID } from "./reported-model.js";
 import {
   buildModelConfigOption,
-  MODEL_CONFIG_ID,
   resolveModelPreference,
   type SessionModelState,
 } from "./session-model.js";

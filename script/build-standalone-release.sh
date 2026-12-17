@@ -33,8 +33,12 @@ for item in "${platforms[@]}"; do
 
   bun build ./src/binary-entry.ts --compile --no-compile-autoload-dotenv --no-compile-autoload-bunfig --target="$bun_target" --outfile "$work/$adapter_binary"
 
-  pack_json="$(cd "$work" && npm --cache "$out_dir/npm-cache" pack "${sdk_package}@${sdk_version}" --json)"
-  pack_file="$(node -e 'const fs=require("fs"); const p=JSON.parse(fs.readFileSync(0,"utf8")); console.log(p[0].filename)' <<< "$pack_json")"
+  pack_file="$(cd "$work" && npm pack --loglevel=error --ignore-scripts "${sdk_package}@${sdk_version}")"
+  integrity="$(node -p 'require("./package-lock.json").packages["node_modules/" + process.argv[1]].integrity' "$sdk_package")"
+  if [[ "sha512-$(openssl dgst -sha512 -binary < "$work/$pack_file" | openssl base64 -A)" != "$integrity" ]]; then
+    echo "Runtime integrity mismatch for $sdk_package" >&2
+    exit 1
+  fi
   tar -xzf "$work/$pack_file" -C "$work" "package/$sdk_binary"
   mv "$work/package/$sdk_binary" "$work/$sdk_binary"
   rm -rf "$work/package" "$work/$pack_file"

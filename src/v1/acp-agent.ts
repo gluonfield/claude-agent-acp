@@ -429,11 +429,13 @@ import {
   startModeUnderPolicy,
 } from "../session-mode.js";
 import {
-  getAvailableModels,
   MODEL_CONFIG_ID,
   modelDisplayName,
   modelEntryFor,
   resolveReportedModel,
+} from "../reported-model.js";
+import {
+  getAvailableModels,
   sessionModelRows,
   type SessionModelState,
   withCurrentModelInfo,
@@ -5810,8 +5812,6 @@ export class ClaudeAcpAgent {
                       TURN_NO_RESULT_MESSAGE,
                     );
                   }
-                  // Turn-over is when a title may have landed or become
-                  // generatable; see SessionTitles.onTurnEnd.
                   await session.titles.onTurnEnd(session);
                 }
                 break;
