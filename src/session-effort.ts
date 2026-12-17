@@ -1,5 +1,7 @@
 import type { SessionConfigOption } from "@agentclientprotocol/sdk/unstable";
 import type { EffortLevel, ModelInfo, Settings } from "@anthropic-ai/claude-agent-sdk";
+import { AIR_REASONING_EFFORTS_KEY, withAirMeta } from "./air-extension.js";
+import { readQuerySettings } from "./query-settings.js";
 import { EFFORT_CONFIG_ID } from "./session-config-ids.js";
 
 export { EFFORT_CONFIG_ID } from "./session-config-ids.js";
@@ -22,6 +24,32 @@ export function effortFlagSettings(
 ): { effortLevel: EffortLevel | null; ultracode?: true } {
   const effortLevel = toSdkEffortLevel(value);
   return ultracode ? { effortLevel, ultracode: true } : { effortLevel };
+}
+
+/**
+ * `configOptions` whose effort option shows the level that Claude Code runs:
+ * `applied.effort` of its `get_settings` answer, e.g. "medium". The adapter
+ * reads the level from the settings files, and Claude Code does not apply
+ * every level there: 2.1.337 and 2.1.341 ignore a top-level `effortLevel` of
+ * the user settings and run the model's own level.
+ *
+ * "Default" stays: it names no level, and Claude Code is asked only for an
+ * option that shows one. Nothing changes either when Claude Code reports no
+ * level, or one that the option does not list.
+ */
+export async function withEffortInEffect(
+  query: object,
+  configOptions: SessionConfigOption[],
+): Promise<SessionConfigOption[]> {
+  const option = configOptions.find((candidate) => candidate.id === EFFORT_CONFIG_ID);
+  if (option?.type !== "select" || option.currentValue === "default") return configOptions;
+  const inEffect = (await readQuerySettings(query))?.applied?.effort;
+  if (!option.options.some((entry) => "value" in entry && entry.value === inEffect)) {
+    return configOptions;
+  }
+  return configOptions.map((candidate) =>
+    candidate === option ? { ...option, currentValue: inEffect as string } : candidate,
+  );
 }
 
 /**
@@ -102,17 +130,49 @@ export function effortLevelName(level: string): string {
     .join(" ");
 }
 
+/**
+ * The effort levels of `model`, or `[]` when it has no effort support. They
+ * are in Claude Code's order, which lists the levels from lowest to highest
+ * ("low" to "max"), as ACP v2 asks of a `thought_level` select. Nothing here
+ * sorts them.
+ */
+export function supportedEffortLevels(model: ModelInfo | undefined): string[] {
+  return model?.supportsEffort ? [...(model.supportedEffortLevels ?? [])] : [];
+}
+
+/**
+ * The effort that the adapter recommends of `levels`: "medium" when the model
+ * offers it, else the first level. The SDK names no recommended effort.
+ */
+export function recommendedEffortLevel(levels: readonly string[]): string | undefined {
+  return levels.includes("medium") ? "medium" : levels[0];
+}
+
+/**
+ * The `_meta` of a `model` option entry for `model`: its effort levels and
+ * the recommended one, at `_meta.jetbrains.air.reasoningEfforts`. They match
+ * the effort option that {@link buildEffortConfigOption} builds for the
+ * model, without its `default` row. Undefined for a model without effort
+ * levels.
+ */
+export function modelReasoningEffortsMeta(
+  model: ModelInfo | undefined,
+): Record<string, unknown> | undefined {
+  const values = supportedEffortLevels(model);
+  const recommended = recommendedEffortLevel(values);
+  if (recommended === undefined) return undefined;
+  return withAirMeta(undefined, AIR_REASONING_EFFORTS_KEY, { values, recommended });
+}
+
 export function buildEffortConfigOption(
   modelInfos: ModelInfo[],
   currentModelId: string,
   currentEffortLevel: string | undefined,
 ): SessionConfigOption | undefined {
-  const currentModelInfo = modelInfos.find((model) => model.value === currentModelId);
-  const supportedLevels = currentModelInfo?.supportsEffort
-    ? (currentModelInfo.supportedEffortLevels ?? [])
-    : [];
+  const supportedLevels = supportedEffortLevels(
+    modelInfos.find((model) => model.value === currentModelId),
+  );
   if (supportedLevels.length === 0) return undefined;
-
   const options = [
     { value: "default", name: "Default" },
     ...supportedLevels.map((level) => ({

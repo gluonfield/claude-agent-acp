@@ -3,12 +3,15 @@ import type {
   CompleteElicitationNotification,
   CreateElicitationRequest,
   CreateElicitationResponse,
+  McpServerAcp,
+  QuotaStatusUpdateNotification,
   ReadTextFileRequest,
   ReadTextFileResponse,
   RequestPermissionResponse,
   WriteTextFileRequest,
   WriteTextFileResponse,
 } from "@agentclientprotocol/sdk/unstable";
+import type { McpHttpServerConfig } from "@anthropic-ai/claude-agent-sdk";
 import type { AcpSessionNotification } from "./acp-subagents.js";
 import type { AcpPermissionRequest } from "./permissions/presentation.js";
 
@@ -41,6 +44,14 @@ export interface AcpClient {
   completeElicitation(params: CompleteElicitationNotification): Promise<void>;
   /** Sends `auth/status_update`: the connection's auth state changed. */
   authStatusUpdate(params: AuthStatusUpdateNotification): Promise<void>;
+  /** Sends `quota/status_update`: the connection's account quota snapshot changed. */
+  quotaStatusUpdate(params: QuotaStatusUpdateNotification): Promise<void>;
   /** Send a custom (extension) notification, e.g. `_claude/sdkMessage`. */
   extNotification(method: string, params: Record<string, unknown>): Promise<void>;
+  /**
+   * The SDK config of an MCP server that the client serves over this
+   * connection (`"type": "acp"`): an endpoint that sends each MCP request to
+   * the client as `mcp/message` (see `McpOverAcp` in `mcp-servers.ts`).
+   */
+  mcpServerOverAcp(server: McpServerAcp): Promise<McpHttpServerConfig>;
 }

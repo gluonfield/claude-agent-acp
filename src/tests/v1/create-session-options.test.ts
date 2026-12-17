@@ -1,22 +1,32 @@
-import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, onTestFinished, vi } from "vitest";
 import {
   CreateElicitationRequest,
   RequestError,
   SessionNotification,
 } from "@agentclientprotocol/sdk/unstable";
-import type { ClientCapabilities } from "@agentclientprotocol/sdk/unstable";
-import { getSessionMessages, type Options } from "@anthropic-ai/claude-agent-sdk";
+import type {
+  ClientCapabilities,
+  SessionConfigOption,
+  SystemPrompt,
+} from "@agentclientprotocol/sdk/unstable";
+import { forkSession, getSessionMessages, type Options } from "@anthropic-ai/claude-agent-sdk";
 import type { ClaudeAcpAgent as ClaudeAcpAgentType } from "../../v1/acp-agent.js";
 import type { AcpClient } from "../../acp-client.js";
 import type { AcpSessionNotification } from "../../acp-subagents.js";
 import { ALLOW_BYPASS } from "../../permissions/modes.js";
 import { NativeSubagentRuntime } from "../../native-subagents.js";
-import { startupFailure } from "../helpers.js";
+import { setModelRefusal, sideloadRefusal, startupFailure } from "../helpers.js";
+import { spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
+/** The session that the mocked SDK `forkSession` makes. */
+const FORK_ID = "3d0f7a52-9b1e-4c7d-8e2a-6f4b5c1d0e9a";
+
 let capturedOptions: Options | undefined;
+/** The queries that the SDK started, each one a Claude Code process. */
+let queryStarts: number;
 let contextUsageResult: (() => Promise<{ rawMaxTokens: number; model?: string }>) | undefined;
 let contextUsageCalls: Array<{ detail?: "summary" | "full" } | undefined> = [];
 let sessionMessages: Record<string, unknown>[];
@@ -25,6 +35,13 @@ let initModels: Record<string, unknown>[] | undefined;
 /** Holds the CLI initialization until the test resolves it. */
 let initGate: Promise<void> | undefined;
 let initError: Error | undefined;
+/** The settings files that Claude Code reports as skipped (`get_settings` `errors`). */
+let settingsErrors: Array<{ file?: string; path: string; message: string }> | undefined;
+/** When set, Claude Code refuses a start that has MCP servers with it. */
+let mcpServersRefusal: Error | undefined;
+let missingConversation: string | undefined;
+/** When set, the SDK refuses the query's options with it: `query()` throws. */
+let optionsRefusal: Error | undefined;
 let setModelImpl: ((model: string) => Promise<void>) | undefined;
 let interruptImpl: (() => Promise<undefined>) | undefined;
 let closeSpy: ReturnType<typeof vi.fn<() => void>>;
@@ -34,6 +51,15 @@ let mcpAuthenticateImpl: (serverName: string) => Promise<{
   requiresUserAction: boolean;
   callbackExpected: boolean;
 }>;
+/** `remote_control_auto_enable` of the `initialize` result; left out when unset. */
+let remoteControlAutoEnable: boolean | undefined;
+/** The pid that `query()` gives to the `onProcessSpawned` hook of its options, as the SDK does at the spawn; no call when unset. */
+let spawnPid: number | undefined;
+/** `pid` of the `initialize` result; left out when unset. */
+let initPid: number | undefined;
+/** The query's `enableRemoteControl`; left off the query when unset. */
+let enableRemoteControlImpl:
+  ((enabled: boolean, name?: string) => Promise<{ session_url?: string }>) | undefined;
 vi.mock("@anthropic-ai/claude-agent-sdk", async () => {
   const actual = await vi.importActual<typeof import("@anthropic-ai/claude-agent-sdk")>(
     "@anthropic-ai/claude-agent-sdk",
@@ -42,13 +68,35 @@ vi.mock("@anthropic-ai/claude-agent-sdk", async () => {
   return {
     ...actual,
     query: (args: { prompt: unknown; options: Options }) => {
+      if (optionsRefusal) throw optionsRefusal;
       capturedOptions = args.options;
+      queryStarts++;
+      if (spawnPid !== undefined) {
+        const hooks = args.options as { onProcessSpawned?: (pid: number, info: object) => void };
+        hooks.onProcessSpawned?.(spawnPid, { spawnSyncMs: 0 });
+      }
+      // Like Claude Code's, the stream stays open until the query is closed.
+      let streamClosed = () => {};
+      const closed = new Promise<void>((resolve) => (streamClosed = resolve));
       return makeMockQuery({
         interrupt: () => (interruptImpl ? interruptImpl() : Promise.resolve(undefined)),
-        close: () => closeSpy(),
+        close: () => {
+          closeSpy();
+          streamClosed();
+        },
+        next: async () => {
+          await closed;
+          return { done: true as const, value: undefined };
+        },
         initializationResult: async () => {
           await initGate;
           if (initError) throw initError;
+          if (mcpServersRefusal && Object.keys(args.options.mcpServers ?? {}).length > 0) {
+            throw mcpServersRefusal;
+          }
+          if (args.options.resume && args.options.resume === missingConversation) {
+            throw new Error(`No conversation found with session ID: ${args.options.resume}`);
+          }
           return initializationResponse();
         },
         setModel: (model: string) => (setModelImpl ? setModelImpl(model) : Promise.resolve()),
@@ -56,11 +104,14 @@ vi.mock("@anthropic-ai/claude-agent-sdk", async () => {
           contextUsageCalls.push(opts);
           return contextUsageResult ? contextUsageResult() : Promise.resolve(DEFAULT_CONTEXT_USAGE);
         },
+        getSettings: async () => ({ applied: {}, errors: settingsErrors }),
         mcpServerStatus: () => mcpServerStatusResult(),
         mcpAuthenticate: (serverName: string) => mcpAuthenticateImpl(serverName),
+        ...(enableRemoteControlImpl ? { enableRemoteControl: enableRemoteControlImpl } : {}),
       });
     },
     getSessionMessages: vi.fn(() => sessionMessagesResult()),
+    forkSession: vi.fn(async () => ({ sessionId: FORK_ID })),
   };
 });
 
@@ -74,6 +125,10 @@ function initializationResponse() {
         supportsAutoMode: true,
       },
     ],
+    ...(remoteControlAutoEnable === undefined
+      ? {}
+      : { remote_control_auto_enable: remoteControlAutoEnable }),
+    ...(initPid === undefined ? {} : { pid: initPid }),
   };
 }
 
@@ -100,14 +155,20 @@ describe("createSession options merging", () => {
 
   beforeEach(async () => {
     capturedOptions = undefined;
+    queryStarts = 0;
     contextUsageResult = undefined;
     contextUsageCalls = [];
     sessionMessages = [];
     sessionMessagesResult = async () => sessionMessages;
     vi.mocked(getSessionMessages).mockClear();
+    vi.mocked(forkSession).mockClear();
     initModels = undefined;
     initGate = undefined;
     initError = undefined;
+    settingsErrors = undefined;
+    mcpServersRefusal = undefined;
+    missingConversation = undefined;
+    optionsRefusal = undefined;
     setModelImpl = undefined;
     interruptImpl = undefined;
     closeSpy = vi.fn<() => void>();
@@ -116,6 +177,10 @@ describe("createSession options merging", () => {
       requiresUserAction: false,
       callbackExpected: false,
     });
+    remoteControlAutoEnable = undefined;
+    enableRemoteControlImpl = undefined;
+    spawnPid = undefined;
+    initPid = undefined;
 
     vi.resetModules();
     const acpAgent = await import("../../v1/acp-agent.js");
@@ -280,9 +345,9 @@ describe("createSession options merging", () => {
         .at(-1)
         ?.map((option) => [option.id, option.currentValue]),
     ).toEqual([
-      ["mode", "plan"],
       ["model", "child-model"],
       ["effort", "low"],
+      ["mode", "plan"],
       ["agent", "Explore"],
     ]);
     expect(
@@ -325,7 +390,16 @@ describe("createSession options merging", () => {
     };
     const observedAgent = new ClaudeAcpAgent(client);
     await observedAgent.initialize({ protocolVersion: 1, clientCapabilities: { subagents: {} } });
+    const setupPublished = Promise.withResolvers<void>();
+    const publish = observedAgent.publishCurrentSubagentStates.bind(observedAgent);
+    vi.spyOn(observedAgent, "publishCurrentSubagentStates").mockImplementation((sessionId) => {
+      const published = publish(sessionId);
+      setupPublished.resolve(published);
+      return published;
+    });
     const { sessionId } = await observedAgent.newSession({ cwd: process.cwd(), mcpServers: [] });
+    // Let session setup publish its snapshot before the test starts any children.
+    await setupPublished.promise;
     const session = observedAgent.sessions[sessionId]!;
     const runtime = (session.nativeSubagentRuntime = new NativeSubagentRuntime(
       "rfd",
@@ -371,6 +445,60 @@ describe("createSession options merging", () => {
     ]);
     expect(announcements[1]).not.toHaveProperty("cwd");
   });
+
+  it.each(["session/resume", "session/load"] as const)(
+    "announces a child that still works again after the response of a %s of the active session",
+    async (request) => {
+      const updates: AcpSessionNotification[] = [];
+      const client = createMockClient();
+      client.sessionUpdate = async (notification) => {
+        updates.push(notification);
+      };
+      const observedAgent = new ClaudeAcpAgent(client);
+      await observedAgent.initialize({ protocolVersion: 1, clientCapabilities: { subagents: {} } });
+      const params = { cwd: process.cwd(), mcpServers: [] };
+      const { sessionId } = await observedAgent.newSession(params);
+      // The new session's own work after its response is done.
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      const session = observedAgent.sessions[sessionId]!;
+      const runtime = (session.nativeSubagentRuntime = new NativeSubagentRuntime(
+        "rfd",
+        sessionId,
+        session,
+        (notification) => client.sessionUpdate(notification),
+        { log: () => {} },
+      ));
+      await runtime.taskStarted(
+        { taskId: "working", subagentType: "Explore", description: "Map the code" },
+        async () => {},
+      );
+      await runtime.taskStarted({ taskId: "ended", subagentType: "Explore" }, async () => {});
+      await runtime.finishTask("ended", "completed", async () => {});
+      updates.length = 0;
+
+      // The same settings: the session's query, and the child's run, go on. The
+      // stored history launches no subagent, so a load's replay announces none.
+      if (request === "session/load") await observedAgent.loadSession({ sessionId, ...params });
+      else await observedAgent.resumeSession({ sessionId, ...params });
+      expect(observedAgent.sessions[sessionId]).toBe(session);
+
+      await vi.waitFor(() =>
+        expect(updates.filter(({ update }) => update.sessionUpdate === "subagent_update")).toEqual([
+          {
+            sessionId,
+            update: {
+              sessionUpdate: "subagent_update",
+              sessionId: "working",
+              title: "Map the code",
+              description: "Explore",
+              capabilities: { cancel: {} },
+              state: { state: "running" },
+            },
+          },
+        ]),
+      );
+    },
+  );
 
   it("reports an AIR child's model switch under its current generation", async () => {
     const updates: AcpSessionNotification[] = [];
@@ -581,23 +709,59 @@ describe("createSession options merging", () => {
     expect(capturedOptions?.env?.HOME).toBe("/custom/home");
   });
 
-  it("asks the SDK for a predicted follow-up prompt per turn", async () => {
-    await agent.newSession({
-      cwd: process.cwd(),
-      mcpServers: [],
+  describe("the predicted follow-up prompt", () => {
+    const AIR = { _meta: { jetbrains: { air: { version: 1, capabilities: [] } } } };
+    const ADVERTISED = { session: { promptSuggestions: {} } };
+
+    // Claude Code spends a request per turn on a prediction: only a client
+    // that gets the prediction has it on.
+    it.each<[string, ClientCapabilities, true | undefined]>([
+      ["AIR", AIR as ClientCapabilities, true],
+      ["a client that advertises session.promptSuggestions", ADVERTISED, true],
+      ["no other client", {}, undefined],
+    ])("asks the SDK for it for %s", async (_, clientCapabilities, asked) => {
+      await agent.initialize({ protocolVersion: 1, clientCapabilities });
+      await agent.newSession({ cwd: process.cwd(), mcpServers: [] });
+
+      expect(capturedOptions!.promptSuggestions).toBe(asked);
     });
 
-    expect(capturedOptions!.promptSuggestions).toBe(true);
+    it("lets a caller turn it off", async () => {
+      await agent.initialize({ protocolVersion: 1, clientCapabilities: ADVERTISED });
+      await agent.newSession({
+        cwd: process.cwd(),
+        mcpServers: [],
+        _meta: { claudeCode: { options: { promptSuggestions: false } } },
+      });
+
+      expect(capturedOptions!.promptSuggestions).toBe(false);
+    });
   });
 
-  it("lets a caller turn the predicted follow-up prompt off", async () => {
+  it.each<{ name: string; option: string; own?: unknown; byDefault?: unknown }>([
+    { name: "sends MCP servers over stdin", option: "mcpServersDelivery" },
+    { name: "lets a caller choose the MCP delivery", option: "mcpServersDelivery", own: "argv" },
+    { name: "sends settings over stdin", option: "settingsDelivery" },
+    { name: "lets a caller choose settings delivery", option: "settingsDelivery", own: "argv" },
+    {
+      name: "asks where auto mode cannot check",
+      option: "askWhenAutoModeCannotCheck",
+      byDefault: true,
+    },
+    {
+      name: "lets a caller keep such actions refused",
+      option: "askWhenAutoModeCannotCheck",
+      byDefault: true,
+      own: false,
+    },
+  ])("$name", async ({ option, own, byDefault = "initialize" }) => {
     await agent.newSession({
       cwd: process.cwd(),
       mcpServers: [],
-      _meta: { claudeCode: { options: { promptSuggestions: false } } },
+      ...(own !== undefined && { _meta: { claudeCode: { options: { [option]: own } } } }),
     });
 
-    expect(capturedOptions!.promptSuggestions).toBe(false);
+    expect((capturedOptions as Record<string, unknown>)[option]).toBe(own ?? byDefault);
   });
 
   it("defaults tools to claude_code preset when not provided", async () => {
@@ -997,29 +1161,20 @@ describe("createSession options merging", () => {
       });
     });
 
-    it("rejects an unsupported mode without creating a session", async () => {
+    it.each<{ name: string; systemPrompt: SystemPrompt }>([
+      { name: "an unsupported mode", systemPrompt: { mode: "_vendor", content: [text("x")] } },
+      {
+        name: "content other than text",
+        systemPrompt: {
+          mode: "append",
+          content: [{ type: "image", data: "", mimeType: "image/png" }],
+        },
+      },
+      { name: "no content", systemPrompt: { mode: "override", content: [] } },
+    ])("rejects $name without creating a session", async ({ systemPrompt }) => {
       capturedOptions = undefined;
       await expect(
-        agent.newSession({
-          cwd: process.cwd(),
-          mcpServers: [],
-          systemPrompt: { mode: "_vendor", content: [text("x")] },
-        }),
-      ).rejects.toMatchObject({ code: RequestError.invalidParams().code });
-      expect(capturedOptions).toBeUndefined();
-    });
-
-    it("rejects content other than text without creating a session", async () => {
-      capturedOptions = undefined;
-      await expect(
-        agent.newSession({
-          cwd: process.cwd(),
-          mcpServers: [],
-          systemPrompt: {
-            mode: "append",
-            content: [{ type: "image", data: "", mimeType: "image/png" }],
-          },
-        }),
+        agent.newSession({ cwd: process.cwd(), mcpServers: [], systemPrompt }),
       ).rejects.toMatchObject({ code: RequestError.invalidParams().code });
       expect(capturedOptions).toBeUndefined();
     });
@@ -1039,6 +1194,24 @@ describe("createSession options merging", () => {
         preset: "claude_code",
         append: "New instructions.",
       });
+    });
+
+    it("keeps a live session's subagent sessions known to the client when a resume recreates it", async () => {
+      const { sessionId } = await agent.newSession({ cwd: process.cwd(), mcpServers: [] });
+      await agent.client.sessionUpdate({
+        sessionId,
+        update: { sessionUpdate: "subagent_update", sessionId: "agent-42" },
+      });
+
+      await agent.resumeSession({
+        sessionId,
+        cwd: process.cwd(),
+        systemPrompt: { mode: "append", content: [text("New instructions.")] },
+      });
+
+      expect(() => agent.assertNoChildSession("agent-42", "prompt")).toThrow(
+        "agent-42 is a subagent session",
+      );
     });
 
     it("rejects an unsupported systemPrompt on resume of a live session", async () => {
@@ -1242,6 +1415,32 @@ describe("createSession options merging", () => {
     expect(capturedOptions!.mcpServers).toHaveProperty("acp-server");
   });
 
+  it("starts the session without an acp server that gets no endpoint", async () => {
+    agent = new ClaudeAcpAgent(
+      {
+        ...createMockClient(),
+        mcpServerOverAcp: async () => {
+          throw new Error("listen EPERM");
+        },
+      },
+      { log: () => {}, error: () => {} },
+    );
+
+    const { sessionId } = await agent.newSession({
+      cwd: process.cwd(),
+      mcpServers: [
+        { type: "acp", name: "tools", serverId: "tools:1" },
+        { name: "files", command: "node", args: ["files.js"], env: [] },
+      ],
+    });
+
+    expect(Object.keys(capturedOptions!.mcpServers ?? {})).toEqual(["files"]);
+    // What the first turn reports (see "MCP server startup failures").
+    expect(agent.sessions[sessionId].unservedMcpServers).toEqual([
+      { name: "tools", status: "failed", error: "listen EPERM" },
+    ]);
+  });
+
   describe("thinking config from MAX_THINKING_TOKENS", () => {
     let originalMaxThinking: string | undefined;
 
@@ -1403,27 +1602,61 @@ describe("createSession options merging", () => {
     });
 
     it("answers session/options with what session/new returns, from a query that it closes", async () => {
-      const options = await agent.sessionOptions({ cwd, additionalDirectories: ["/extra"] });
+      const mcpServers = { docs: { command: "docs-server" } };
+      const settings = { disableAllHooks: false, env: { EXAMPLE: "1" } };
+      const managedSettings = { permissions: { deny: ["WebSearch"] } };
+      const clientOptions = { mcpServers, settings, managedSettings, strictMcpConfig: false };
+      const context = {
+        cwd,
+        additionalDirectories: ["/extra"],
+        _meta: { claudeCode: { options: clientOptions } },
+      };
+      const options = await agent.sessionOptions(context);
 
       expect(capturedOptions).toMatchObject({
         cwd,
         additionalDirectories: ["/extra"],
-        mcpServers: {},
+        settingSources: ["user", "project", "local"],
+        settings: { disableAllHooks: true, env: settings.env },
+        managedSettings: { ...managedSettings, allowManagedHooksOnly: true },
+        strictMcpConfig: true,
         persistSession: false,
       });
+      expect(capturedOptions!.mcpServers).toEqual({});
+      expect(capturedOptions!.hooks).toBeUndefined();
       expect(capturedOptions!.resume).toBeUndefined();
       expect(closeSpy).toHaveBeenCalledTimes(1);
       expect(agent.sessions).toEqual({});
       expect(updates).toEqual([]);
 
-      const { sessionId, ...created } = await agent.newSession({ cwd, mcpServers: [] });
+      const { sessionId, ...created } = await agent.newSession({ ...context, mcpServers: [] });
       expect(sessionId).toBeDefined();
       expect(capturedOptions!.persistSession).toBeUndefined();
+      expect(capturedOptions!.managedSettings).toEqual({ permissions: { deny: ["WebSearch"] } });
+      expect(capturedOptions).toMatchObject({
+        settings: { disableAllHooks: false },
+        strictMcpConfig: false,
+        mcpServers,
+      });
       expect(options).toEqual(created);
     });
 
+    it("lists the options of session/new as model, effort, mode", async () => {
+      const created = await agent.newSession({ cwd, mcpServers: [] });
+      // The client lists them in this order.
+      expect(created.configOptions?.map((option) => option.id)).toEqual([
+        "model",
+        "effort",
+        "mode",
+      ]);
+    });
+
     it("answers session/options of a held session with its current options, without a query", async () => {
-      const { sessionId } = await agent.newSession({ cwd, mcpServers: [] });
+      const { sessionId } = await agent.newSession({
+        cwd,
+        mcpServers: [{ name: "docs", type: "http", url: "https://example.test/mcp", headers: [] }],
+        systemPrompt: { mode: "append", content: [{ type: "text", text: "Be brief." }] },
+      });
       const { configOptions } = await agent.setSessionConfigOption({
         sessionId,
         configId: "model",
@@ -1431,12 +1664,44 @@ describe("createSession options merging", () => {
       });
       capturedOptions = undefined;
 
-      const options = await agent.sessionOptions({ cwd, sessionId });
+      const options = await agent.sessionOptions({ cwd, sessionId, additionalDirectories: [] });
 
       expect(capturedOptions).toBeUndefined();
       expect(options).toEqual({ modes: agent.sessions[sessionId]!.modes, configOptions });
       expect(values(options).model).toBe("claude-haiku-4-5");
     });
+
+    it.each(["stored", "not yet stored"] as const)(
+      "predicts resume in a changed workspace without replacing the held session (%s)",
+      async (transcript) => {
+        const { sessionId } = await agent.newSession({
+          cwd,
+          mcpServers: [],
+          configOptions: [
+            { configId: "model", value: "claude-haiku-4-5" },
+            { configId: "mode", value: "plan" },
+          ],
+        });
+        const held = agent.sessions[sessionId]!;
+        if (transcript === "not yet stored") missingConversation = sessionId;
+
+        const context = { cwd, sessionId, additionalDirectories: [path.join(cwd, "src")] };
+        const preview = await agent.sessionOptions(context);
+        const probe = capturedOptions;
+        expect(agent.sessions[sessionId]).toBe(held);
+        expect(held.queryClosed).not.toBe(true);
+        expect(values(held).model).toBe("claude-haiku-4-5");
+
+        const { modes, configOptions } = await agent.resumeSession(context);
+        expect(preview).toEqual({ modes, configOptions });
+        expect(probe).toMatchObject({
+          persistSession: false,
+          additionalDirectories: context.additionalDirectories,
+        });
+        expect(probe!.resume).toBe(transcript === "stored" ? sessionId : undefined);
+        expect(probe!.sessionId).not.toBe(sessionId);
+      },
+    );
 
     it("answers session/options of a stored session from a query that resumes it", async () => {
       const sessionId = "7f1c5b0e-3c53-4c0c-9d0a-0d6c1f0a2b11";
@@ -1448,9 +1713,86 @@ describe("createSession options merging", () => {
       expect(agent.sessions).toEqual({});
     });
 
+    /** Lets the agent guard the writers of a session, as AIR does. */
+    const guardWriters = () =>
+      agent.initialize({
+        protocolVersion: 1,
+        clientCapabilities: {
+          _meta: { jetbrains: { air: { version: 1, capabilities: ["sessionWriterGuard"] } } },
+        },
+      });
+    /** The pid of a new live process. */
+    const live = async () => {
+      const child = spawn("sleep", ["30"]);
+      await new Promise((resolve) => child.once("spawn", resolve));
+      onTestFinished(() => void child.kill());
+      return child.pid!;
+    };
+
+    it("records the process of a session/options probe at its spawn, so a writer check skips its record", async () => {
+      const sessionId = "7f1c5b0e-3c53-4c0c-9d0a-0d6c1f0a2b11";
+      await guardWriters();
+      // The probe resumes the session, and its process records it.
+      const probe = await live();
+      spawnPid = probe;
+      let records = [{ pid: probe, sessionId, entrypoint: "sdk-ts", status: "idle" }];
+      const { SessionWriters } = await import("../../v1/session-writers.js");
+      const writers = new SessionWriters({ recordsOf: async () => records });
+      (agent as any).sessionWriters = writers;
+
+      await agent.sessionOptions({ cwd, sessionId });
+      // The probe is closed and can still be alive, as right before a load.
+      await expect(writers.assertWritable(sessionId)).resolves.toBeUndefined();
+
+      const terminal = await live();
+      records = [...records, { pid: terminal, sessionId, entrypoint: "cli", status: "busy" }];
+      await expect(writers.assertWritable(sessionId)).rejects.toMatchObject({
+        data: { reason: "thread_active_writer", held: { entrypoint: "cli", status: "busy" } },
+      });
+    });
+
+    it("records the pid of the initialize response of a probe when a wrapper executable has another pid", async () => {
+      const sessionId = "7f1c5b0e-3c53-4c0c-9d0a-0d6c1f0a2b11";
+      await guardWriters();
+      // The SDK spawns the wrapper, and the wrapper starts Claude Code.
+      spawnPid = await live();
+      initPid = await live();
+      const records = [{ pid: initPid, sessionId, entrypoint: "sdk-ts", status: "idle" }];
+      const { SessionWriters } = await import("../../v1/session-writers.js");
+      const writers = new SessionWriters({ recordsOf: async () => records });
+      (agent as any).sessionWriters = writers;
+
+      await agent.sessionOptions({ cwd, sessionId });
+      await expect(writers.assertWritable(sessionId)).resolves.toBeUndefined();
+    });
+
+    it("skips the record of a session/options probe in a writer check before the probe answers initialize", async () => {
+      const sessionId = "7f1c5b0e-3c53-4c0c-9d0a-0d6c1f0a2b11";
+      await guardWriters();
+      spawnPid = await live();
+      const { SessionWriters } = await import("../../v1/session-writers.js");
+      // The probe process writes its record before it answers `initialize`.
+      const records = [{ pid: spawnPid, sessionId, entrypoint: "sdk-ts", status: "idle" }];
+      (agent as any).sessionWriters = new SessionWriters({ recordsOf: async () => records });
+      let release!: () => void;
+      initGate = new Promise<void>((resolve) => (release = resolve));
+
+      const probing = agent.sessionOptions({ cwd, sessionId });
+      try {
+        // The probe process is spawned and writes its record.
+        await vi.waitFor(() => expect(capturedOptions).toBeDefined());
+        await expect(
+          (agent as any).assertSoleWriter(sessionId) as Promise<void>,
+        ).resolves.toBeUndefined();
+      } finally {
+        release();
+        await probing;
+      }
+    });
+
     it("fails session/options of an unknown session with -32002", async () => {
       const sessionId = "7f1c5b0e-3c53-4c0c-9d0a-0d6c1f0a2b11";
-      initError = new Error(`No conversation found with session ID: ${sessionId}`);
+      missingConversation = sessionId;
 
       await expect(agent.sessionOptions({ cwd, sessionId })).rejects.toMatchObject({
         code: RequestError.sessionNotFound(sessionId).code,
@@ -1489,9 +1831,13 @@ describe("createSession options merging", () => {
     it.each([
       ["an unknown configId", { configId: "nope", value: "x" }],
       ["a boolean for a select", { configId: "model", type: "boolean" as const, value: true }],
-      ["a value the option does not offer", { configId: "model", value: "gpt-4" }],
+      ["a model Claude Code does not know", { configId: "model", value: "gpt-4" }],
     ])("skips an entry with %s and sets the entries after it", async (_name, entry) => {
       const plain = await agent.newSession({ cwd, mcpServers: [] });
+      // An id the option does not list goes to Claude Code, which refuses an unknown one.
+      setModelImpl = async (model) => {
+        throw setModelRefusal(`Model '${model}' not found`, "not_found");
+      };
 
       const response = await agent.newSession({
         cwd,
@@ -1525,7 +1871,7 @@ describe("createSession options merging", () => {
       errors.mockRestore();
     });
 
-    it.each(["newSession", "loadSession", "resumeSession"] as const)(
+    it.each(["newSession", "loadSession", "resumeSession", "unstable_forkSession"] as const)(
       "%s rejects two entries of one configId before it starts a query",
       async (method) => {
         await expect(
@@ -1543,6 +1889,8 @@ describe("createSession options merging", () => {
           data: { configId: "mode" },
         });
         expect(capturedOptions).toBeUndefined();
+        // A fork copies no transcript either.
+        expect(forkSession).not.toHaveBeenCalled();
       },
     );
 
@@ -1570,6 +1918,94 @@ describe("createSession options merging", () => {
         expect(updates.map((u) => u.update.sessionUpdate)).not.toContain("config_option_update");
       },
     );
+
+    describe("model reasoning efforts", () => {
+      const AIR_CLIENT = {
+        _meta: { jetbrains: { air: { version: 1, capabilities: [] } } },
+      } as ClientCapabilities;
+      const efforts = (values: string[], recommended: string) => ({
+        jetbrains: { air: { version: 1, reasoningEfforts: { values, recommended } } },
+      });
+      const entryMetas = (response: { configOptions?: SessionConfigOption[] | null }) => {
+        const model = response.configOptions?.find((option) => option.id === "model");
+        return Object.fromEntries(
+          (model?.type === "select" ? model.options : []).flatMap((entry) =>
+            "value" in entry ? [[entry.value, entry._meta]] : [],
+          ),
+        );
+      };
+      const expected = {
+        "claude-sonnet-4-6": efforts(["low", "medium", "high"], "medium"),
+        "claude-haiku-4-5": efforts(["low", "medium"], "medium"),
+      };
+
+      it("names each model's efforts in every answer to an AIR client, without a capability", async () => {
+        await agent.initialize({ protocolVersion: 1, clientCapabilities: AIR_CLIENT });
+        const created = await agent.newSession({ cwd, mcpServers: [] });
+        expect(entryMetas(created)).toEqual(expected);
+
+        const set = await agent.setSessionConfigOption({
+          sessionId: created.sessionId,
+          configId: "model",
+          value: "claude-haiku-4-5",
+        });
+        expect(entryMetas(set)).toEqual(expected);
+        const effort = await agent.setSessionConfigOption({
+          sessionId: created.sessionId,
+          configId: "effort",
+          value: "low",
+        });
+        expect(entryMetas(effort)).toEqual(expected);
+
+        const sessionId = "7f1c5b0e-3c53-4c0c-9d0a-0d6c1f0a2b11";
+        expect(entryMetas(await agent.loadSession({ sessionId, cwd, mcpServers: [] }))).toEqual(
+          expected,
+        );
+        expect(
+          entryMetas(await agent.resumeSession({ sessionId: "resumed", cwd, mcpServers: [] })),
+        ).toEqual(expected);
+        expect(
+          entryMetas(await agent.unstable_forkSession({ sessionId, cwd, mcpServers: [] })),
+        ).toEqual(expected);
+        // The fork's command list goes out after the response. Wait for it, so
+        // that it does not reach the updates of the next test.
+        await vi.waitFor(() =>
+          expect(
+            updates.some(
+              (u) =>
+                u.sessionId === FORK_ID && u.update.sessionUpdate === "available_commands_update",
+            ),
+          ).toBe(true),
+        );
+      });
+
+      it("names no efforts to a client that is not AIR", async () => {
+        await agent.initialize({ protocolVersion: 1, clientCapabilities: {} });
+        const created = await agent.newSession({ cwd, mcpServers: [] });
+        expect(entryMetas(created)).toEqual({
+          "claude-sonnet-4-6": undefined,
+          "claude-haiku-4-5": undefined,
+        });
+      });
+    });
+
+    it("sets the configOptions of a session/fork on the fork, without an update", async () => {
+      const response = await agent.unstable_forkSession({
+        sessionId: "7f1c5b0e-3c53-4c0c-9d0a-0d6c1f0a2b11",
+        cwd,
+        mcpServers: [],
+        configOptions: [
+          { configId: "model", value: "claude-haiku-4-5" },
+          { configId: "mode", value: "plan" },
+        ],
+      });
+
+      expect(response.sessionId).toBe(FORK_ID);
+      expect(capturedOptions).toMatchObject({ resume: FORK_ID });
+      expect(values(response)).toMatchObject({ model: "claude-haiku-4-5", mode: "plan" });
+      expect(response.modes?.currentModeId).toBe("plan");
+      expect(updates.filter((u) => u.sessionId === FORK_ID)).toEqual([]);
+    });
 
     it("leaves the warning of an Auto mode fallback for the first prompt", async () => {
       const response = await agent.newSession({
@@ -1642,11 +2078,131 @@ describe("createSession options merging", () => {
       expect(closeSpy).toHaveBeenCalled();
     });
 
+    it.each([
+      ["session/new", () => agent.newSession({ cwd: process.cwd(), mcpServers: [] })],
+      ["session/options", () => agent.sessionOptions({ cwd: process.cwd() })],
+    ])("refuses %s when Claude Code skipped a settings file", async (_method, request) => {
+      settingsErrors = [
+        { file: "/home/u/.claude/settings.json", path: "", message: "Invalid or malformed JSON" },
+      ];
+      await expect(request()).rejects.toMatchObject({
+        code: RequestError.internalError().code,
+        message:
+          "Internal error: Claude Code skipped the invalid settings file /home/u/.claude/settings.json " +
+          "(Invalid or malformed JSON), so its permission rules, sandbox settings and hooks would not apply. " +
+          "Fix the file and start the session again.",
+        data: { settingsErrors },
+      });
+      expect(closeSpy).toHaveBeenCalledOnce();
+      expect(Object.keys(agent.sessions)).toEqual([]);
+    });
+
+    it("starts a session without the MCP servers that Claude Code refuses", async () => {
+      mcpServersRefusal = sideloadRefusal();
+
+      const { sessionId } = await agent.newSession({
+        cwd: process.cwd(),
+        mcpServers: [{ name: "files", command: "/bin/files", args: [], env: [] }],
+        _meta: {
+          claudeCode: {
+            options: {
+              mcpServers: { linear: { type: "http", url: "https://mcp.linear.app/mcp" } },
+            },
+          },
+        },
+      });
+
+      // The refused query is closed, and the session runs on the second one.
+      expect(closeSpy).toHaveBeenCalledOnce();
+      expect(capturedOptions!.mcpServers).toEqual({});
+      expect(agent.sessions[sessionId]!.unservedMcpServers).toEqual(
+        ["files", "linear"].map((name) => ({
+          name,
+          status: "failed",
+          error: expect.stringContaining("disableSideloadFlags"),
+        })),
+      );
+    });
+
+    it("fails a session that Claude Code still refuses without its MCP servers", async () => {
+      // As for a client's plugins.
+      initError = startupFailure("sideload_flags_disabled", "--plugin-dir is disabled.");
+
+      await expect(
+        agent.newSession({
+          cwd: process.cwd(),
+          mcpServers: [{ name: "files", command: "/bin/files", args: [], env: [] }],
+        }),
+      ).rejects.toMatchObject({
+        message: "Internal error: --plugin-dir is disabled.",
+        data: { startupFailureReason: "sideload_flags_disabled" },
+      });
+      expect(closeSpy).toHaveBeenCalledTimes(2);
+      expect(capturedOptions!.mcpServers).toEqual({});
+    });
+
     it("passes on an exit error that names no reason", async () => {
       initError = new Error("Claude Code process exited with code 1. stderr: boom");
       await expect(agent.newSession({ cwd: process.cwd(), mcpServers: [] })).rejects.toBe(
         initError,
       );
+    });
+
+    it("names CLAUDE_CODE_EXECUTABLE when its Claude Code is too old for stdin", async () => {
+      vi.stubEnv("CLAUDE_CODE_EXECUTABLE", "/opt/claude");
+      onTestFinished(() => {
+        vi.unstubAllEnvs();
+      });
+      // What Claude Code 2.1.326 exits with.
+      initError = new Error(
+        "Claude Code process exited with code 1. stderr: error: unknown option '--initialize-fields=settings'",
+      );
+      await expect(agent.newSession({ cwd: process.cwd(), mcpServers: [] })).rejects.toMatchObject({
+        code: RequestError.internalError().code,
+        message: expect.stringContaining(
+          "The Claude Code that CLAUDE_CODE_EXECUTABLE names (/opt/claude) is too old",
+        ),
+        data: { details: initError.message },
+      });
+    });
+
+    it("reports an unsupported Windows CLI before opening settings watchers", async () => {
+      vi.stubGlobal("process", { ...process, platform: "win32" });
+      vi.stubEnv("CLAUDE_CODE_EXECUTABLE", "custom.bat");
+      const { SettingsManager } = await import("../../settings.js");
+      const initialized = vi.spyOn(SettingsManager.prototype, "initialize");
+      onTestFinished(() => {
+        initialized.mockRestore();
+        vi.unstubAllEnvs();
+        vi.unstubAllGlobals();
+      });
+
+      await expect(agent.newSession({ cwd: process.cwd(), mcpServers: [] })).rejects.toMatchObject({
+        code: RequestError.internalError().code,
+        message: expect.stringContaining("custom.bat"),
+      });
+      expect(initialized).not.toHaveBeenCalled();
+    });
+
+    it("disposes the settings of a session whose options the SDK refuses", async () => {
+      // What SDK 0.3.328 throws from `query()` for a hook matcher without `hooks`.
+      optionsRefusal = new Error(
+        "The session was not started, because the hooks option can't be sent to Claude Code: " +
+          "hooks.PreToolUse[0].hooks must be an array of callbacks. Fix that value and try again.",
+      );
+      // The module that the agent of this test loaded (see `beforeEach`).
+      const { SettingsManager } = await import("../../settings.js");
+      const initialized = vi.spyOn(SettingsManager.prototype, "initialize");
+      const disposed = vi.spyOn(SettingsManager.prototype, "dispose");
+
+      await expect(agent.newSession({ cwd: process.cwd(), mcpServers: [] })).rejects.toBe(
+        optionsRefusal,
+      );
+
+      expect(initialized).toHaveBeenCalled();
+      expect(disposed).toHaveBeenCalledTimes(initialized.mock.calls.length);
+      initialized.mockRestore();
+      disposed.mockRestore();
     });
   });
 
@@ -1681,56 +2237,69 @@ describe("createSession options merging", () => {
       expect(typeof capturedOptions!.onElicitation).toBe("function");
     });
 
-    it("starts MCP OAuth as an ACP URL elicitation and completes it after reconnect", async () => {
-      let statusCall = 0;
-      mcpServerStatusResult = async () =>
-        statusCall++ === 0
-          ? [{ name: "linear", status: "needs-auth" }]
-          : [{ name: "linear", status: "connected" }];
-      const authenticate = vi.fn(async () => ({
-        authUrl: "https://example.com/oauth/authorize",
-        requiresUserAction: true,
-        callbackExpected: true,
-      }));
-      mcpAuthenticateImpl = authenticate;
-      const createElicitation = vi.fn(async (_request: CreateElicitationRequest) => ({
-        action: "accept" as const,
-      }));
-      const completeElicitation = vi.fn(async () => {});
-      Object.assign((agent as unknown as { client: object }).client, {
-        createElicitation,
-        completeElicitation,
-      });
+    it.each([
+      ["needs authentication", ["needs-auth"]],
+      // Claude Code still connects it when a warm `session/new` returns.
+      ["is still connecting", ["pending", "needs-auth"]],
+    ])(
+      "starts MCP OAuth as an ACP URL elicitation for a server that %s and completes it after reconnect",
+      async (_, before) => {
+        let statusCall = 0;
+        mcpServerStatusResult = async () => [
+          { name: "linear", status: before[statusCall++] ?? "connected" },
+        ];
+        const authenticate = vi.fn(async () => ({
+          authUrl: "https://example.com/oauth/authorize",
+          requiresUserAction: true,
+          callbackExpected: true,
+        }));
+        mcpAuthenticateImpl = authenticate;
+        const createElicitation = vi.fn(async (_request: CreateElicitationRequest) => ({
+          action: "accept" as const,
+        }));
+        const completeElicitation = vi.fn(async () => {});
+        Object.assign((agent as unknown as { client: object }).client, {
+          createElicitation,
+          completeElicitation,
+        });
 
-      await agent.initialize({
-        protocolVersion: 1,
-        clientCapabilities: { elicitation: { url: {} } },
-      });
-      const { sessionId } = await agent.newSession({
-        cwd: process.cwd(),
-        mcpServers: [
-          { name: "linear", type: "http", url: "https://mcp.linear.app/mcp", headers: [] },
-        ],
-      });
+        await agent.initialize({
+          protocolVersion: 1,
+          clientCapabilities: { elicitation: { url: {} } },
+        });
+        const { sessionId } = await agent.newSession({
+          cwd: process.cwd(),
+          mcpServers: [
+            { name: "linear", type: "http", url: "https://mcp.linear.app/mcp", headers: [] },
+          ],
+        });
+        // A `pending` read waits one status poll (1 s) before it reads again.
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+        onTestFinished(() => {
+          vi.useRealTimers();
+        });
+        await vi.waitFor(() => expect(statusCall).toBeGreaterThan(0));
+        await vi.advanceTimersByTimeAsync(1_000);
 
-      await vi.waitFor(() => expect(completeElicitation).toHaveBeenCalledOnce());
+        await vi.waitFor(() => expect(completeElicitation).toHaveBeenCalledOnce());
 
-      expect(authenticate).toHaveBeenCalledWith("linear");
-      expect(createElicitation).toHaveBeenCalledOnce();
-      const request = createElicitation.mock.calls[0]![0];
-      expect(request.mode).toBe("url");
-      if (request.mode !== "url") throw new Error("Expected a URL elicitation");
-      expect(request).toMatchObject({
-        mode: "url",
-        sessionId,
-        message: "Authenticate with MCP server linear",
-        url: "https://example.com/oauth/authorize",
-        elicitationId: expect.stringMatching(/^mcp-oauth-/),
-      });
-      expect(completeElicitation).toHaveBeenCalledWith({
-        elicitationId: request.elicitationId,
-      });
-    });
+        expect(authenticate).toHaveBeenCalledWith("linear");
+        expect(createElicitation).toHaveBeenCalledOnce();
+        const request = createElicitation.mock.calls[0]![0];
+        expect(request.mode).toBe("url");
+        if (request.mode !== "url") throw new Error("Expected a URL elicitation");
+        expect(request).toMatchObject({
+          mode: "url",
+          sessionId,
+          message: "Authenticate with MCP server linear",
+          url: "https://example.com/oauth/authorize",
+          elicitationId: expect.stringMatching(/^mcp-oauth-/),
+        });
+        expect(completeElicitation).toHaveBeenCalledWith({
+          elicitationId: request.elicitationId,
+        });
+      },
+    );
 
     it("still merges user-provided disallowedTools when AskUserQuestion is enabled", async () => {
       await agent.initialize({
@@ -1775,6 +2344,179 @@ describe("createSession options merging", () => {
 
       expect(closed).toBe("closed");
       expect(closeSpy).toHaveBeenCalledOnce();
+    });
+  });
+
+  describe("requests of one session that overlap", () => {
+    const params = { sessionId: "lifecycle-probe", cwd: process.cwd(), mcpServers: [] };
+
+    it.each(["loadSession", "resumeSession"] as const)(
+      "starts one Claude Code process for two %s calls in the same tick",
+      async (open) => {
+        await Promise.all([agent[open](params), agent[open](params)]);
+
+        expect(queryStarts).toBe(1);
+      },
+    );
+
+    it.each(["closeSession", "deleteSession"] as const)(
+      "%s ends the session that a running load starts",
+      async (end) => {
+        const loading = agent.loadSession(params);
+
+        await Promise.all([loading, agent[end]({ sessionId: params.sessionId })]);
+
+        expect(closeSpy).toHaveBeenCalledOnce();
+        expect((agent as unknown as { sessions: object }).sessions).toEqual({});
+      },
+    );
+
+    it("reuses a live session that a session/new resumes", async () => {
+      const cwd = process.cwd();
+      const { sessionId } = await agent.newSession({ cwd, mcpServers: [] });
+
+      await agent.newSession({
+        cwd,
+        mcpServers: [],
+        _meta: { claudeCode: { options: { resume: sessionId } } },
+      });
+
+      expect(queryStarts).toBe(1);
+    });
+  });
+
+  it("closes the query of a session start that ends after dispose, and registers no session", async () => {
+    const starting = agent.newSession({ cwd: process.cwd(), mcpServers: [] });
+
+    await agent.dispose();
+
+    await expect(starting).rejects.toThrow("session has ended");
+    expect(closeSpy).toHaveBeenCalledOnce();
+    expect((agent as unknown as { sessions: object }).sessions).toEqual({});
+  });
+
+  describe("Remote Control at session start", () => {
+    it("starts after the session/new response when Claude Code asks for it", async () => {
+      remoteControlAutoEnable = true;
+      const enableRemoteControl = vi.fn(async () => ({
+        session_url: "https://claude.ai/code/session_123",
+      }));
+      enableRemoteControlImpl = enableRemoteControl;
+
+      await agent.newSession({ cwd: process.cwd(), mcpServers: [] });
+      const startedAtResponse = enableRemoteControl.mock.calls.length;
+      await vi.waitFor(() => expect(enableRemoteControl).toHaveBeenCalled());
+
+      expect(startedAtResponse).toBe(0);
+      expect(enableRemoteControl).toHaveBeenCalledExactlyOnceWith(true);
+    });
+
+    it("starts again on the new query of a provider switch, and not at a later resume", async () => {
+      remoteControlAutoEnable = true;
+      const enableRemoteControl = vi.fn(async () => ({
+        session_url: "https://claude.ai/code/session_123",
+      }));
+      enableRemoteControlImpl = enableRemoteControl;
+      const sessionUpdate = vi.spyOn(agent.client, "sessionUpdate");
+      const notices = () =>
+        sessionUpdate.mock.calls.filter(([{ update }]) =>
+          JSON.stringify(update).includes("Remote Control connected"),
+        );
+      const params = { cwd: process.cwd(), mcpServers: [] };
+      const { sessionId } = await agent.newSession(params);
+      await vi.waitFor(() => expect(notices()).toHaveLength(1));
+
+      // Closing the old query ends its Remote Control.
+      await agent.unstable_setProvider({
+        providerId: "main",
+        apiType: "anthropic",
+        baseUrl: "https://gw.example",
+        headers: {},
+      });
+      await vi.waitFor(() => expect(notices()).toHaveLength(2));
+      await agent.resumeSession({ sessionId, ...params });
+      // Past the timer of the resume's setup response, which runs the connect.
+      await new Promise((resolve) => setTimeout(resolve, 20));
+
+      expect(enableRemoteControl).toHaveBeenCalledTimes(2);
+      expect(enableRemoteControl).toHaveBeenLastCalledWith(true);
+      expect(notices()).toHaveLength(2);
+    });
+
+    it.each<[string, (agent: ClaudeAcpAgentType, sessionId: string) => Promise<unknown>]>([
+      [
+        "a provider switch",
+        (agent) =>
+          agent.unstable_setProvider({
+            providerId: "main",
+            apiType: "anthropic",
+            baseUrl: "https://gw.example",
+            headers: {},
+          }),
+      ],
+      [
+        "a resume that changes its options",
+        (agent, sessionId) =>
+          agent.resumeSession({
+            sessionId,
+            cwd: process.cwd(),
+            mcpServers: [],
+            _meta: { claudeCode: { options: { maxTurns: 10 } } },
+          }),
+      ],
+    ])(
+      "keeps Remote Control off on the new query of %s after /remote-control off",
+      async (_case, restart) => {
+        remoteControlAutoEnable = true;
+        const enableRemoteControl = vi.fn(async () => ({
+          session_url: "https://claude.ai/code/session_123",
+        }));
+        enableRemoteControlImpl = enableRemoteControl;
+        const { sessionId } = await agent.newSession({ cwd: process.cwd(), mcpServers: [] });
+        await vi.waitFor(() => expect(enableRemoteControl).toHaveBeenCalledOnce());
+        await agent.prompt({ sessionId, prompt: [{ type: "text", text: "/remote-control off" }] });
+        const optionsBefore = capturedOptions;
+
+        await restart(agent, sessionId);
+        // Past the timer of a setup response, which connects a new query.
+        await new Promise((resolve) => setTimeout(resolve, 20));
+
+        expect(capturedOptions).not.toBe(optionsBefore);
+        expect(enableRemoteControl.mock.calls).toEqual([[true], [false]]);
+      },
+    );
+
+    it("keeps Remote Control off on the new query of a provider switch while /remote-control off is still out", async () => {
+      remoteControlAutoEnable = true;
+      let turnOff!: () => void;
+      const enableRemoteControl = vi.fn(async (enabled: boolean) => {
+        // The off request is still out when the provider switch restarts the query.
+        if (!enabled) await new Promise<void>((resolve) => (turnOff = resolve));
+        return { session_url: "https://claude.ai/code/session_123" };
+      });
+      enableRemoteControlImpl = enableRemoteControl;
+      const { sessionId } = await agent.newSession({ cwd: process.cwd(), mcpServers: [] });
+      await vi.waitFor(() => expect(enableRemoteControl).toHaveBeenCalledOnce());
+      const off = agent.prompt({
+        sessionId,
+        prompt: [{ type: "text", text: "/remote-control off" }],
+      });
+      await vi.waitFor(() => expect(enableRemoteControl).toHaveBeenCalledTimes(2));
+      const optionsBefore = capturedOptions;
+
+      await agent.unstable_setProvider({
+        providerId: "main",
+        apiType: "anthropic",
+        baseUrl: "https://gw.example",
+        headers: {},
+      });
+      turnOff();
+      await off;
+      // Past the timers of the restart's setup work.
+      await new Promise((resolve) => setTimeout(resolve, 20));
+
+      expect(capturedOptions).not.toBe(optionsBefore);
+      expect(enableRemoteControl.mock.calls).toEqual([[true], [false]]);
     });
   });
 

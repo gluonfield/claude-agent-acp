@@ -17,11 +17,12 @@
  * the user to finish there. Building the elicitations and reading the
  * answers is shared with v1 (`elicitation.ts`).
  */
-import type {
-  CompleteElicitationNotification,
+import {
   CreateElicitationRequest,
-  CreateElicitationResponse,
+  type CompleteElicitationNotification,
+  type CreateElicitationResponse,
 } from "@agentclientprotocol/sdk/unstable";
+import type * as v2 from "@agentclientprotocol/sdk/experimental/v2/unstable";
 import type { CanUseTool, Options, Query } from "@anthropic-ai/claude-agent-sdk";
 import type { Logger } from "../logger.js";
 import {
@@ -34,7 +35,39 @@ import {
   type ElicitationSupport,
 } from "../elicitation.js";
 import { startMcpServerAuthentication } from "../mcp-oauth.js";
-import type { RequestTarget } from "./tasks.js";
+import type { RequestContext, RequestTarget } from "./tasks.js";
+
+/**
+ * The v2 form of an elicitation that the shared module built in v1 types.
+ *
+ * A form's string properties go without `pattern`: v1 has the keyword, and v2
+ * removed it. Only an MCP server's schema can carry one, since it is relayed
+ * as the server sent it. The server still gets the answer as the client sent
+ * it, and checks it against its own schema.
+ *
+ * Nothing else changes, and the cast does not check the rest: the v1 types
+ * accept a property schema with any `type`, and the v2 types accept an
+ * unknown one only in a received value.
+ */
+export function v2ElicitationRequest(
+  request: CreateElicitationRequest,
+): v2.CreateElicitationRequest {
+  if (request.mode !== "form") return request as v2.CreateElicitationRequest;
+  // The custom modes of the union keep `mode` a string, so it does not narrow.
+  const { requestedSchema } = request as Extract<CreateElicitationRequest, { mode: "form" }>;
+  const properties = Object.fromEntries(
+    Object.entries(requestedSchema.properties ?? {}).map(([name, property]) => {
+      if (property.type !== "string" || !("pattern" in property)) return [name, property];
+      // eslint-disable-next-line @typescript-eslint/no-unused-vars
+      const { pattern, ...rest } = property;
+      return [name, rest];
+    }),
+  );
+  return {
+    ...request,
+    requestedSchema: { ...requestedSchema, properties },
+  } as v2.CreateElicitationRequest;
+}
 
 /** What the elicitations need of the connection and the session. */
 export interface ElicitationHost {
@@ -185,28 +218,37 @@ export class SessionElicitations {
    * module doc).
    */
   private elicit(target: RequestTarget, toolSignal: AbortSignal, holdAcceptedUrl = false): Elicit {
-    return (request) =>
-      target.openRequest(toolSignal, async (signal) => {
-        const outcome = await elicitUnlessWithdrawn(signal, (signal) =>
-          this.host.createElicitation(request, signal),
-        );
-        const elicitationId = (request as { elicitationId?: unknown }).elicitationId;
-        if (
-          holdAcceptedUrl &&
-          request.mode === "url" &&
-          typeof elicitationId === "string" &&
-          "response" in outcome &&
-          outcome.response.action === "accept"
-        ) {
-          // Opened before this request settles, so the state stays
-          // `requires_action`. Claude Code gets the answer at once: the MCP
-          // server waits for the user's interaction itself.
-          void target.openRequest(toolSignal, (signal) =>
-            this.untilCompleted(elicitationId, signal),
+    return (request) => {
+      const toolCallId = "sessionId" in request ? request.toolCallId : undefined;
+      const context: RequestContext =
+        typeof toolCallId === "string" ? { type: "tool_call", toolCallId } : { type: "session" };
+      return target.openRequest(
+        toolSignal,
+        async (signal) => {
+          const outcome = await elicitUnlessWithdrawn(signal, (signal) =>
+            this.host.createElicitation(request, signal),
           );
-        }
-        return outcome;
-      });
+          const elicitationId = (request as { elicitationId?: unknown }).elicitationId;
+          if (
+            holdAcceptedUrl &&
+            request.mode === "url" &&
+            typeof elicitationId === "string" &&
+            "response" in outcome &&
+            outcome.response.action === "accept"
+          ) {
+            // Keep the request open after consent. Claude Code gets the answer
+            // at once; the MCP server still waits for the user's interaction.
+            void target.openRequest(
+              toolSignal,
+              (signal) => this.untilCompleted(elicitationId, signal),
+              context,
+            );
+          }
+          return outcome;
+        },
+        context,
+      );
+    };
   }
 
   /**

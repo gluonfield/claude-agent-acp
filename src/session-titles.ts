@@ -1,5 +1,10 @@
 import type { SessionNotification } from "@agentclientprotocol/sdk/unstable";
-import { getSessionInfo, type Query, type SDKSessionInfo } from "@anthropic-ai/claude-agent-sdk";
+import {
+  getSessionInfo,
+  type Query,
+  type SDKMessage,
+  type SDKSessionInfo,
+} from "@anthropic-ai/claude-agent-sdk";
 import { ExplicitTitle } from "./session-index/explicit-title.js";
 
 export interface TitledSession {
@@ -41,6 +46,11 @@ export function sanitizeTitle(text: string): string {
     return sanitized;
   }
   return sanitized.slice(0, MAX_TITLE_LENGTH - 1) + "…";
+}
+
+export function titleChangedTo(message: SDKMessage): string | undefined {
+  const frame = message as { subtype?: unknown; title?: string };
+  return frame.subtype === "session_title_changed" ? frame.title : undefined;
 }
 
 export class SessionTitles {
@@ -135,6 +145,13 @@ export class SessionTitles {
     this.persistedTitle = title;
   }
 
+  async onCliTitleChanged(title: string): Promise<void> {
+    if (this.explicit.changing) return;
+    this.settled = true;
+    this.rememberStoredTitle(title);
+    await this.publish(title);
+  }
+
   private async readSessionInfo(session: TitledSession): Promise<SDKSessionInfo | undefined> {
     try {
       return await getSessionInfo(this.sessionId, { dir: session.cwd });
@@ -144,7 +161,7 @@ export class SessionTitles {
     }
   }
 
-  private async publish(rawTitle: string, lastModified: number): Promise<void> {
+  private async publish(rawTitle: string, lastModified?: number): Promise<void> {
     const title = sanitizeTitle(this.agent.clientTitle?.(rawTitle) ?? rawTitle);
     if (title === this.lastTitle) return;
     this.lastTitle = title;
@@ -153,7 +170,7 @@ export class SessionTitles {
       update: {
         sessionUpdate: "session_info_update",
         title,
-        updatedAt: new Date(lastModified).toISOString(),
+        ...(lastModified !== undefined && { updatedAt: new Date(lastModified).toISOString() }),
       },
     });
   }

@@ -18,6 +18,7 @@ import type {
   AskUserQuestionOutput,
 } from "@anthropic-ai/claude-agent-sdk/sdk-tools.js";
 import {
+  AIR_CUSTOM_ANSWER_FIELDS_KEY,
   AIR_CUSTOM_ANSWER_KEY,
   LEGACY_AIR_CUSTOM_ANSWER_KEY,
   withAirMeta,
@@ -257,6 +258,15 @@ export function askUserQuestionsToCreateRequest(
     ...(toolCallId ? { toolCallId } : {}),
     message,
     requestedSchema,
+    ...(airClient && questions.length > 0
+      ? {
+          _meta: withAirMeta(
+            undefined,
+            AIR_CUSTOM_ANSWER_FIELDS_KEY,
+            questions.map((_, index) => questionCustomFieldKey(index)),
+          ),
+        }
+      : {}),
   };
 }
 
@@ -585,6 +595,17 @@ export async function answerMcpElicitation(
     logger.error(`Failed to forward MCP elicitation: ${error}`);
     return { action: "cancel" };
   }
+}
+
+/**
+ * Whether `toolUseID` is the id of a question that Claude Code asks on its own
+ * (its `confirmWithUser`), such as whether to download a connector's file. It
+ * asks through `canUseTool` as AskUserQuestion under a `confirm_<uuid>` id,
+ * and reads the answer from the callback's result: no tool_use and no
+ * tool_result of the stream carry that id.
+ */
+export function isConfirmQuestion(toolUseID: string): boolean {
+  return toolUseID.startsWith("confirm_");
 }
 
 /**
