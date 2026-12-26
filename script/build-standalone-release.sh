@@ -18,6 +18,7 @@ platforms=(
   "darwin-x64|bun-darwin-x64|@anthropic-ai/claude-agent-sdk-darwin-x64|claude-agent-acp|claude"
   "linux-arm64|bun-linux-arm64|@anthropic-ai/claude-agent-sdk-linux-arm64|claude-agent-acp|claude"
   "linux-x64|bun-linux-x64|@anthropic-ai/claude-agent-sdk-linux-x64|claude-agent-acp|claude"
+  "win32-arm64|bun-windows-arm64|@anthropic-ai/claude-agent-sdk-win32-arm64|claude-agent-acp.exe|claude.exe"
   "win32-x64|bun-windows-x64|@anthropic-ai/claude-agent-sdk-win32-x64|claude-agent-acp.exe|claude.exe"
 )
 
