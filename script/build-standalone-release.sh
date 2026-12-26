@@ -13,22 +13,20 @@ sdk_version="$(node -p "require('./package.json').dependencies['@anthropic-ai/cl
 mkdir -p "$out_dir"
 out_dir="$(cd "$out_dir" && pwd)"
 
-platforms=(
-  "darwin-arm64|bun-darwin-arm64|@anthropic-ai/claude-agent-sdk-darwin-arm64|claude-agent-acp|claude"
-  "darwin-x64|bun-darwin-x64|@anthropic-ai/claude-agent-sdk-darwin-x64|claude-agent-acp|claude"
-  "linux-arm64|bun-linux-arm64|@anthropic-ai/claude-agent-sdk-linux-arm64|claude-agent-acp|claude"
-  "linux-x64|bun-linux-x64|@anthropic-ai/claude-agent-sdk-linux-x64|claude-agent-acp|claude"
-  "win32-arm64|bun-windows-arm64|@anthropic-ai/claude-agent-sdk-win32-arm64|claude-agent-acp.exe|claude.exe"
-  "win32-x64|bun-windows-x64|@anthropic-ai/claude-agent-sdk-win32-x64|claude-agent-acp.exe|claude.exe"
-)
-
 npm run build
 
 tmp="$(mktemp -d "$out_dir/.build-XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
 
-for item in "${platforms[@]}"; do
-  IFS="|" read -r platform bun_target sdk_package adapter_binary sdk_binary <<< "$item"
+for platform in {darwin,linux,win32}-{arm64,x64}; do
+  bun_target="bun-${platform/win32/windows}"
+  sdk_package="@anthropic-ai/claude-agent-sdk-$platform"
+  ext=""
+  if [[ "$platform" == win32-* ]]; then
+    ext=".exe"
+  fi
+  adapter_binary="claude-agent-acp$ext"
+  sdk_binary="claude$ext"
   work="$tmp/$platform"
   mkdir -p "$work"
 
